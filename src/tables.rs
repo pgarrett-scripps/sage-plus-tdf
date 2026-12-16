@@ -210,6 +210,16 @@ pub struct LineSpectrum {
     pub intensities: Vec<f32>,
 }
 
+/// A TSF profile spectrum, nonzero samples only: the digitizer sample index of
+/// each (a TOF index, convert with [`crate::TsfReader::mz_model`]) and its
+/// intensity, as stored. Samples are ascending; every sample not listed is 0.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileSpectrum {
+    pub frame_id: u64,
+    pub indices: Vec<u32>,
+    pub intensities: Vec<u32>,
+}
+
 /// One `TimsCalibration` row. ModelType 2 rows feed [`crate::MobilityModel`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct TimsCalibration {

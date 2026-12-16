@@ -1,13 +1,13 @@
 //! TSF acquisitions (`analysis.tsf` + `analysis.tsf_bin`): one spectrum per
 //! frame and no mobility dimension, as written by timsTOF fleX, MALDI and
-//! TIMS-off methods. Line (centroid) spectra are read; profile spectra are not.
+//! TIMS-off methods. Line (centroid) and profile spectra are read.
 //!
 //! The line spectrum layout follows MannLabs TimsRust `timsrust-tsf`; the
 //! `FrameMsMsInfo` precursor table follows ProteoWizard's Bruker TSF reader.
 use crate::{
     DecodeBuffers, Error, ErrorContext, GlobalMetadata, Limits, LineSpectrum, LinearMzScale,
-    MetadataDatabase, MzCalibration, MzModel, Result, TsfFrameInfo, TsfFrameMsMsInfo, compression,
-    invalid, limit, reader::read_exact_at, schema::TdfMetadata,
+    MetadataDatabase, MzCalibration, MzModel, ProfileSpectrum, Result, TsfFrameInfo,
+    TsfFrameMsMsInfo, compression, invalid, limit, reader::read_exact_at, schema::TdfMetadata,
 };
 use std::{
     collections::BTreeMap,
@@ -90,6 +90,18 @@ impl TsfReader {
             return Ok(false);
         }
         Ok(self.global.integer("HasLineSpectra")? == 1)
+    }
+    /// GlobalMetadata `HasProfileSpectra` is 1. A missing or malformed value
+    /// reads as `false`; [`Self::read_profile_spectrum`] tells the two apart.
+    pub fn has_profile_spectra(&self) -> bool {
+        self.profile_spectra_flag().unwrap_or(false)
+    }
+
+    fn profile_spectra_flag(&self) -> Result<bool> {
+        if self.global.get("HasProfileSpectra").is_none() {
+            return Ok(false);
+        }
+        Ok(self.global.integer("HasProfileSpectra")? == 1)
     }
     /// Sorted by the original identifier.
     pub fn frames(&self) -> impl Iterator<Item = &TsfFrameInfo> {
@@ -214,6 +226,118 @@ impl TsfReader {
                     ..Default::default()
                 })
             })
+    }
+
+    /// The frame's profile spectrum, nonzero samples only. Requires
+    /// `HasProfileSpectra` = 1.
+    pub fn read_profile_spectrum(&self, id: u64) -> Result<ProfileSpectrum> {
+        let mut buffers = DecodeBuffers::default();
+        let mut spectrum = ProfileSpectrum::default();
+        self.read_profile_spectrum_into_buffers(id, &mut buffers, &mut spectrum)?;
+        Ok(spectrum)
+    }
+
+    /// Read a profile spectrum through buffers the caller keeps; both are
+    /// cleared first and keep their capacity. The profile is the rest of the
+    /// frame's block after the line spectrum: one Zstandard frame that decodes
+    /// to `DigitizerNumSamples` four-byte intensities in four byte planes.
+    /// Decoding and every limit are those of
+    /// [`read_profile_spectrum`](Self::read_profile_spectrum). On error the
+    /// buffers and the spectrum hold partial data and must not be read.
+    pub fn read_profile_spectrum_into_buffers(
+        &self,
+        id: u64,
+        buffers: &mut DecodeBuffers,
+        spectrum: &mut ProfileSpectrum,
+    ) -> Result<()> {
+        let offset = self.frames.get(&id).and_then(|frame| frame.binary_offset);
+        self.read_profile_inner(id, buffers, spectrum)
+            .map_err(|error| {
+                error.with_context(ErrorContext {
+                    path: Some(self.directory.join("analysis.tsf_bin")),
+                    frame_id: Some(id),
+                    byte_offset: offset,
+                    ..Default::default()
+                })
+            })
+    }
+
+    fn read_profile_inner(
+        &self,
+        id: u64,
+        buffers: &mut DecodeBuffers,
+        spectrum: &mut ProfileSpectrum,
+    ) -> Result<()> {
+        buffers.compressed.clear();
+        spectrum.frame_id = id;
+        spectrum.indices.clear();
+        spectrum.intensities.clear();
+        if !self.profile_spectra_flag()? {
+            return Err(Error::Unsupported(
+                "TSF without profile spectra (HasProfileSpectra is not 1)".into(),
+            ));
+        }
+        let info = self
+            .frames
+            .get(&id)
+            .ok_or_else(|| invalid(format!("unknown frame {id}")))?;
+        let Some(offset) = info.binary_offset else {
+            return Err(crate::field(
+                invalid("frame has no binary offset"),
+                "Frames",
+                "TimsId",
+            ));
+        };
+        let samples = self.global.digitizer_num_samples()? as usize;
+        let mut header = [0u8; 8];
+        read_exact_at(&self.binary, &mut header, offset)?;
+        let block = compression::word(&header, 0)? as usize;
+        let line = compression::word(&header, 4)? as usize;
+        let start = line
+            .checked_add(8)
+            .filter(|start| *start <= block)
+            .ok_or_else(|| invalid("line spectrum extent is outside its block"))?;
+        if offset
+            .checked_add(block as u64)
+            .is_none_or(|end| end > self.binary_length)
+        {
+            return Err(invalid("frame block extent is outside binary file"));
+        }
+        let compressed = block - start;
+        if compressed > self.limits.max_compressed_bytes {
+            return Err(limit(
+                "compressed_bytes",
+                self.limits.max_compressed_bytes,
+                compressed,
+            ));
+        }
+        if compressed == 0 {
+            return Err(invalid("frame block holds no profile spectrum"));
+        }
+        let expected = samples
+            .checked_mul(4)
+            .ok_or_else(|| invalid("decoded extent overflow"))?;
+        if expected > self.limits.max_decompressed_bytes {
+            return Err(limit(
+                "decompressed_bytes",
+                self.limits.max_decompressed_bytes,
+                expected,
+            ));
+        }
+        buffers.compressed.resize(compressed, 0);
+        read_exact_at(&self.binary, &mut buffers.compressed, offset + start as u64)?;
+        compression::zstd_into(
+            &buffers.compressed,
+            expected,
+            self.limits,
+            &mut buffers.decoded,
+        )?;
+        crate::tsf_blob::profile_spectrum_samples(
+            &buffers.decoded,
+            samples,
+            &mut spectrum.indices,
+            &mut spectrum.intensities,
+        )
     }
 
     fn read_line_inner(
