@@ -92,6 +92,17 @@ pub fn spectrum_blobs(data: &[u8]) {
             assert!(intensities.iter().all(|i| i.is_finite() && *i >= 0.0));
         }
     }
+    let mut samples = Vec::new();
+    let mut counts = Vec::new();
+    for _ in 0..2 {
+        if tsf_blob::profile_spectrum_samples(blob, peaks, &mut samples, &mut counts).is_ok() {
+            assert_eq!(blob.len(), peaks * 4);
+            assert_eq!(samples.len(), counts.len());
+            assert!(samples.windows(2).all(|w| w[0] < w[1]));
+            assert!(samples.iter().all(|&s| (s as usize) < peaks));
+            assert!(counts.iter().all(|&c| c != 0));
+        }
+    }
     let mut mz = Vec::new();
     for _ in 0..2 {
         if minitdf_blob::spectrum_peaks(blob, peaks, &mut mz, &mut intensities).is_ok() {

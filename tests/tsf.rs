@@ -1,4 +1,4 @@
-use sage_plus_tdf::{DecodeBuffers, ErrorKind, Limits, LineSpectrum, TsfReader};
+use sage_plus_tdf::{DecodeBuffers, ErrorKind, Limits, LineSpectrum, ProfileSpectrum, TsfReader};
 use std::path::{Path, PathBuf};
 
 fn fixture() -> PathBuf {
@@ -274,4 +274,141 @@ fn read_line_spectrum_into_buffers_reuses_the_decoded_buffer() {
         .read_line_spectrum_into_buffers(2, &mut buffers, &mut spectrum)
         .unwrap();
     assert_eq!(spectrum, reader.read_line_spectrum(2).unwrap());
+}
+
+/// One Zstandard frame of raw (stored) blocks, so a test needs no encoder.
+fn stored_zstandard(data: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
+    frame.extend((data.len() as u32).to_le_bytes());
+    let chunks: Vec<&[u8]> = data.chunks(128 * 1024).collect();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let last = u32::from(i + 1 == chunks.len());
+        frame.extend(&((chunk.len() as u32) << 3 | last).to_le_bytes()[..3]);
+        frame.extend(*chunk);
+    }
+    frame
+}
+
+#[test]
+fn profile_spectra_decode_byte_planes_to_nonzero_samples() {
+    // The synthetic run records 402,280 digitizer samples and stores 16 zero
+    // bytes as each frame's profile, which is not a Zstandard frame.
+    let reader = TsfReader::open(fixture()).unwrap();
+    assert!(reader.has_profile_spectra());
+    let error = reader.read_profile_spectrum(1).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::CorruptData);
+
+    // Rewrite frame 1's block with a real profile behind its line spectrum.
+    let bytes = std::fs::read(fixture().join("analysis.tsf_bin")).unwrap();
+    let line = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let samples = 402_280;
+    let mut values = vec![0u32; samples];
+    values[8] = 16;
+    values[221] = 0x0102_0304;
+    values[samples - 1] = 7;
+    let planes: Vec<u8> = (0..4)
+        .flat_map(|k| values.iter().map(move |v| v.to_le_bytes()[k]))
+        .collect();
+    let profile = stored_zstandard(&planes);
+    let mut binary = Vec::new();
+    binary.extend(((8 + line + profile.len()) as u32).to_le_bytes());
+    binary.extend((line as u32).to_le_bytes());
+    binary.extend(&bytes[8..8 + line]);
+    binary.extend(&profile);
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        fixture().join("analysis.tsf"),
+        temp.path().join("analysis.tsf"),
+    )
+    .unwrap();
+    std::fs::write(temp.path().join("analysis.tsf_bin"), &binary).unwrap();
+    let reader = TsfReader::open(temp.path()).unwrap();
+    let spectrum = reader.read_profile_spectrum(1).unwrap();
+    assert_eq!(spectrum.frame_id, 1);
+    assert_eq!(spectrum.indices, [8, 221, samples as u32 - 1]);
+    assert_eq!(spectrum.intensities, [16, 0x0102_0304, 7]);
+    // The line spectrum in the same block still reads.
+    assert_eq!(reader.read_line_spectrum(1).unwrap().indices.len(), 3);
+
+    // A block that claims bytes past the end of the file is refused.
+    let cut = &binary[..binary.len() - 1];
+    std::fs::write(temp.path().join("analysis.tsf_bin"), cut).unwrap();
+    let reader = TsfReader::open(temp.path()).unwrap();
+    assert_eq!(
+        reader.read_profile_spectrum(1).unwrap_err().kind(),
+        ErrorKind::CorruptData
+    );
+    // So is a decoded length other than DigitizerNumSamples * 4.
+    let short = stored_zstandard(&planes[..planes.len() - 4]);
+    let mut binary = Vec::new();
+    binary.extend(((8 + line + short.len()) as u32).to_le_bytes());
+    binary.extend((line as u32).to_le_bytes());
+    binary.extend(&bytes[8..8 + line]);
+    binary.extend(&short);
+    std::fs::write(temp.path().join("analysis.tsf_bin"), &binary).unwrap();
+    let reader = TsfReader::open(temp.path()).unwrap();
+    assert_eq!(
+        reader.read_profile_spectrum(1).unwrap_err().kind(),
+        ErrorKind::CorruptData
+    );
+    // A limit below the decoded size is a resource limit, not corruption.
+    let limits = Limits {
+        max_decompressed_bytes: samples * 4 - 1,
+        ..Default::default()
+    };
+    let reader = TsfReader::with_limits(temp.path(), limits).unwrap();
+    assert_eq!(
+        reader.read_profile_spectrum(1).unwrap_err().kind(),
+        ErrorKind::ResourceLimit
+    );
+}
+
+/// Set `SAGE_PLUS_PWIZ_BRUKER` to ProteoWizard's
+/// `pwiz/data/vendor_readers/Bruker/Reader_Bruker_Test.data` (Apache-2.0).
+/// The nonzero sample counts and intensity sums are those of the profile
+/// spectra msconvert writes in that directory's reference mzML files
+/// (`timsTOF_autoMSMS_Urine_50s_neg.mzML`, `20percLaser_100fold_1_0_H6_MS.mzML`),
+/// which also hold zero points around each run of nonzero samples.
+#[test]
+fn profile_spectra_match_msconvert_when_available() {
+    let Some(root) = std::env::var_os("SAGE_PLUS_PWIZ_BRUKER") else {
+        println!("skipped: SAGE_PLUS_PWIZ_BRUKER is not set");
+        return;
+    };
+    let root = PathBuf::from(root);
+    for (name, spectra, points, sum) in [
+        ("timsTOF_autoMSMS_Urine_50s_neg.d", 50, 199_432, 6_517_474),
+        ("20percLaser_100fold_1_0_H6_MS.d", 1, 117_464, 4_215_855),
+    ] {
+        let reader = TsfReader::open(root.join(name)).unwrap();
+        assert!(reader.has_profile_spectra(), "{name}");
+        let mut buffers = DecodeBuffers::default();
+        let mut spectrum = ProfileSpectrum::default();
+        let (mut count, mut total, mut frames) = (0usize, 0u64, 0usize);
+        let ids: Vec<u64> = reader.frames().map(|frame| frame.id).collect();
+        for id in ids {
+            reader
+                .read_profile_spectrum_into_buffers(id, &mut buffers, &mut spectrum)
+                .unwrap();
+            let info = reader.frame(id).unwrap();
+            let max = spectrum.intensities.iter().max().copied().unwrap_or(0);
+            assert_eq!(Some(f64::from(max)), info.max_intensity, "{name} {id}");
+            count += spectrum.indices.len();
+            total += spectrum
+                .intensities
+                .iter()
+                .map(|&i| u64::from(i))
+                .sum::<u64>();
+            frames += 1;
+        }
+        assert_eq!((frames, count, total), (spectra, points, sum), "{name}");
+    }
+    // The sample index is the TOF index: msconvert's first nonzero point of
+    // the urine run's frame 1 is sample 8 at m/z 20.004967 (32-bit float).
+    let reader = TsfReader::open(root.join("timsTOF_autoMSMS_Urine_50s_neg.d")).unwrap();
+    let spectrum = reader.read_profile_spectrum(1).unwrap();
+    assert_eq!(spectrum.indices[..2], [8, 40]);
+    let model = reader.mz_model(1).unwrap();
+    assert!((model.mz(8.0).unwrap() - 20.004_966_735_839_844).abs() < 1e-5);
+    assert!((model.mz(40.0).unwrap() - 20.027_446_746_826_172).abs() < 1e-5);
 }
