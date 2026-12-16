@@ -17,16 +17,9 @@ pub(crate) fn word(data: &[u8], offset: usize) -> Result<u32> {
     ))
 }
 
-/// Decode into an existing frame, reusing its three buffers. On error the
-/// frame holds whatever had been decoded so far and must not be read.
-// The frame metadata, the limits and the two buffers are all needed here, and
-// the compressed bytes are borrowed from a buffer the caller owns, so they
-// cannot be grouped into one struct with the decoded buffer.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn decode_into(
-    kind: u32,
+/// The checks and buffer resets every decode starts with.
+fn prepare(
     id: u64,
-    data: &[u8],
     scans: usize,
     peaks: usize,
     limits: Limits,
@@ -64,6 +57,26 @@ pub(crate) fn decode_into(
     frame.scan_offsets.push(0);
     frame.tof_indices.reserve(peaks);
     frame.intensities.reserve(peaks);
+    Ok(())
+}
+
+/// Decode into an existing frame, reusing its three buffers. On error the
+/// frame holds whatever had been decoded so far and must not be read.
+// The frame metadata, the limits and the two buffers are all needed here, and
+// the compressed bytes are borrowed from a buffer the caller owns, so they
+// cannot be grouped into one struct with the decoded buffer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_into(
+    kind: u32,
+    id: u64,
+    data: &[u8],
+    scans: usize,
+    peaks: usize,
+    limits: Limits,
+    decoded: &mut Vec<u8>,
+    frame: &mut Frame,
+) -> Result<()> {
+    prepare(id, scans, peaks, limits, decoded, frame)?;
     match kind {
         2 => decode_v2(data, scans, peaks, limits, decoded, frame)?,
         1 => decode_v1(data, scans, peaks, limits, frame)?,
@@ -76,6 +89,29 @@ pub(crate) fn decode_into(
         return Err(invalid("decoded counts disagree with Frames metadata"));
     }
     Ok(())
+}
+
+/// Decode the leading scans of an LZF frame whose bytes end early, as a frame
+/// cut off by a truncated `analysis.tdf_bin` does. `data` is every byte the file
+/// holds after the frame header. Decoding stops at the first scan whose offset
+/// entry or compressed bytes are missing; every scan before it is checked as
+/// [`decode_into`] checks it. Returns the number of scans decoded, which is
+/// `frame.scan_count()`. More decoded peaks than `peaks` is still an error.
+pub(crate) fn decode_v1_prefix_into(
+    id: u64,
+    data: &[u8],
+    scans: usize,
+    peaks: usize,
+    limits: Limits,
+    frame: &mut Frame,
+) -> Result<usize> {
+    let mut decoded = Vec::new();
+    prepare(id, scans, peaks, limits, &mut decoded, frame)?;
+    let read = decode_v1_scans(data, scans, peaks, limits, frame, true)?;
+    if frame.intensities.len() > peaks || frame.scan_offsets.len() != read + 1 {
+        return Err(invalid("decoded counts disagree with Frames metadata"));
+    }
+    Ok(read)
 }
 
 fn decode_v2(
@@ -257,16 +293,37 @@ fn decode_v1(
     limits: Limits,
     frame: &mut Frame,
 ) -> Result<()> {
+    decode_v1_scans(data, scans, peaks, limits, frame, false).map(|_| ())
+}
+
+/// Decode LZF scans in order. A whole frame (`truncated` false) must reference
+/// exactly its bytes; a truncated one stops before the first scan that is not
+/// all there and returns how many scans it decoded.
+fn decode_v1_scans(
+    data: &[u8],
+    scans: usize,
+    peaks: usize,
+    limits: Limits,
+    frame: &mut Frame,
+    truncated: bool,
+) -> Result<usize> {
     let table_bytes = scans
         .checked_add(1)
         .and_then(|n| n.checked_mul(4))
         .ok_or_else(|| invalid("scan table overflow"))?;
-    if data.len() < table_bytes {
-        return Err(invalid("truncated scan offset table"));
-    }
-    if word(data, 0)? as usize != table_bytes + 8
-        || word(data, scans * 4)? as usize != data.len() + 8
-    {
+    // Offset entries present; scan `i` needs entries `i` and `i + 1`.
+    let available = if truncated {
+        (data.len() / 4).saturating_sub(1).min(scans)
+    } else {
+        if data.len() < table_bytes {
+            return Err(invalid("truncated scan offset table"));
+        }
+        if word(data, scans * 4)? as usize != data.len() + 8 {
+            return Err(invalid("unreferenced bytes in LZF frame"));
+        }
+        scans
+    };
+    if data.len() >= 4 && word(data, 0)? as usize != table_bytes + 8 {
         return Err(invalid("unreferenced bytes in LZF frame"));
     }
     let per_scan_limit = peaks
@@ -274,13 +331,16 @@ fn decode_v1(
         .ok_or_else(|| invalid("scan limit overflow"))?
         .min(limits.max_decompressed_bytes);
     let mut decoded_bytes = 0usize;
-    for scan in 0..scans {
+    for scan in 0..available {
         let start = (word(data, scan * 4)? as usize)
             .checked_sub(8)
             .ok_or_else(|| invalid("invalid scan start"))?;
         let end = (word(data, (scan + 1) * 4)? as usize)
             .checked_sub(8)
             .ok_or_else(|| invalid("invalid scan end"))?;
+        if truncated && end > data.len() && start <= end {
+            return Ok(scan);
+        }
         if start < table_bytes || start > end || end > data.len() {
             return Err(invalid("invalid compressed scan range"));
         }
@@ -325,7 +385,7 @@ fn decode_v1(
         }
         frame.scan_offsets.push(frame.intensities.len());
     }
-    Ok(())
+    Ok(available)
 }
 
 #[cfg(test)]
@@ -610,5 +670,52 @@ mod tests {
         let mut gap = compressed.to_vec();
         gap[0..4].copy_from_slice(&24u32.to_le_bytes());
         assert!(decode(1, 1, &gap, 2, 2, Limits::default()).is_err());
+    }
+
+    #[test]
+    fn lzf_prefix_keeps_whole_leading_scans_of_a_truncated_frame() {
+        let data = lzf_frame(&[&[-10, 5, -3, 7, 9], &[], &[-2, 1]]);
+        let whole = decode(1, 1, &data, 3, 4, Limits::default()).unwrap();
+        let mut frame = Frame::default();
+        let read = decode_v1_prefix_into(1, &data, 3, 4, Limits::default(), &mut frame).unwrap();
+        assert_eq!((read, &frame), (3, &whole));
+        // Every cut gives whole leading scans, a prefix of the whole frame.
+        let mut previous = 0;
+        for cut in 0..data.len() {
+            let read = decode_v1_prefix_into(1, &data[..cut], 3, 4, Limits::default(), &mut frame)
+                .unwrap();
+            assert!(read >= previous && read < 3, "cut {cut} read {read}");
+            previous = read;
+            assert_eq!(frame.scan_offsets, whole.scan_offsets[..=read]);
+            let peaks = whole.scan_offsets[read];
+            assert_eq!(frame.tof_indices, whole.tof_indices[..peaks]);
+            assert_eq!(frame.intensities, whole.intensities[..peaks]);
+        }
+        // Scan 0 ends at byte 37 of the 41; scan 1 is empty and ends there too.
+        let read =
+            decode_v1_prefix_into(1, &data[..40], 3, 4, Limits::default(), &mut frame).unwrap();
+        assert_eq!((read, frame.intensities.len()), (2, 3));
+    }
+
+    #[test]
+    fn lzf_prefix_still_rejects_corrupt_scans_and_excess_peaks() {
+        let data = lzf_frame(&[&[-10, 5, -3, 7, 9], &[], &[-2, 1]]);
+        let cut = &data[..data.len() - 1];
+        let mut frame = Frame::default();
+        // Fewer declared peaks than the whole scans hold.
+        assert!(decode_v1_prefix_into(1, cut, 3, 2, Limits::default(), &mut frame).is_err());
+        // A first offset that leaves bytes unreferenced.
+        let mut gap = cut.to_vec();
+        gap[0..4].copy_from_slice(&28u32.to_le_bytes());
+        assert!(decode_v1_prefix_into(1, &gap, 3, 4, Limits::default(), &mut frame).is_err());
+        // A scan that ends before it starts.
+        let mut backwards = cut.to_vec();
+        backwards[4..8].copy_from_slice(&20u32.to_le_bytes());
+        assert!(decode_v1_prefix_into(1, &backwards, 3, 4, Limits::default(), &mut frame).is_err());
+        let limits = Limits {
+            max_scans: 2,
+            ..Default::default()
+        };
+        assert!(decode_v1_prefix_into(1, cut, 3, 4, limits, &mut frame).is_err());
     }
 }

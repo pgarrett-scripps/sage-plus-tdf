@@ -66,6 +66,8 @@ pub fn decoder(data: &[u8]) {
             &mut frame,
         );
     }
+    // The truncated-frame reader takes any prefix of an LZF frame.
+    let _ = compression::decode_v1_prefix_into(3, &data[5..], scans, peaks, limits, &mut frame);
 }
 
 /// The TSF line spectrum and miniTDF spectrum blobs: the first two bytes are

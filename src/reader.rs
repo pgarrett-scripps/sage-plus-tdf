@@ -1,9 +1,10 @@
 //! File-backed acquisition access over validated TDF metadata and raw frame decoding.
 use crate::{
     AcquisitionType, DecodeBuffers, DiaFrameMsMsInfo, DiaFrameMsMsWindow, DiaFrameMsMsWindowGroup,
-    Error, ErrorContext, Frame, FrameInfo, GlobalMetadata, Limits, LinearMobilityScale,
-    LinearMzScale, MetadataDatabase, MobilityModel, MzCalibration, MzModel, PasefFrameMsMsInfo,
-    Precursor, Result, TimsCalibration, compression, invalid, limit, schema::TdfMetadata,
+    Error, ErrorContext, Frame, FrameInfo, FrameTruncation, GlobalMetadata, Limits,
+    LinearMobilityScale, LinearMzScale, MetadataDatabase, MobilityModel, MzCalibration, MzModel,
+    PasefFrameMsMsInfo, Precursor, Result, TimsCalibration, compression, invalid, limit,
+    schema::TdfMetadata,
 };
 use std::{
     collections::BTreeMap,
@@ -220,6 +221,38 @@ impl TdfReader {
         self.read_frame_into_parts(id, &mut buffers.compressed, &mut buffers.decoded, frame)
     }
 
+    /// Read a frame that a truncated `analysis.tdf_bin` may have cut off, and
+    /// say what was lost. Opt-in: [`read_frame`](Self::read_frame) and the
+    /// other readers keep rejecting such a frame with `CorruptData`, so a
+    /// truncated acquisition never yields silently partial data.
+    ///
+    /// A frame whose bytes are all in the file is read exactly as
+    /// [`read_frame_into_buffers`](Self::read_frame_into_buffers) reads it, with
+    /// every check, and returns `None`. An LZF frame (`TimsCompressionType` 1)
+    /// whose header claims bytes past the end of the file is decoded up to the
+    /// first scan whose bytes are not all present, and returns the
+    /// [`FrameTruncation`] that counts what was read and what the frame
+    /// declares. Each decoded scan is checked as in a whole frame; the
+    /// declared `Frames.NumPeaks` becomes an upper bound. A truncated Zstandard
+    /// frame (type 2) cannot be decoded in part and is still an error.
+    pub fn read_frame_allow_truncation(
+        &self,
+        id: u64,
+        buffers: &mut DecodeBuffers,
+        frame: &mut Frame,
+    ) -> Result<Option<FrameTruncation>> {
+        self.with_frame_context(
+            id,
+            self.read_frame_into_inner(
+                id,
+                &mut buffers.compressed,
+                &mut buffers.decoded,
+                frame,
+                true,
+            ),
+        )
+    }
+
     fn read_frame_into_parts(
         &self,
         id: u64,
@@ -227,16 +260,23 @@ impl TdfReader {
         decoded: &mut Vec<u8>,
         frame: &mut Frame,
     ) -> Result<()> {
+        self.with_frame_context(
+            id,
+            self.read_frame_into_inner(id, data, decoded, frame, false)
+                .map(|_| ()),
+        )
+    }
+
+    fn with_frame_context<T>(&self, id: u64, result: Result<T>) -> Result<T> {
         let offset = self.frames.get(&id).map(|info| info.binary_offset);
-        self.read_frame_into_inner(id, data, decoded, frame)
-            .map_err(|error| {
-                error.with_context(ErrorContext {
-                    path: Some(self.directory.join("analysis.tdf_bin")),
-                    frame_id: Some(id),
-                    byte_offset: offset,
-                    ..Default::default()
-                })
+        result.map_err(|error| {
+            error.with_context(ErrorContext {
+                path: Some(self.directory.join("analysis.tdf_bin")),
+                frame_id: Some(id),
+                byte_offset: offset,
+                ..Default::default()
             })
+        })
     }
 
     fn read_frame_into_inner(
@@ -245,7 +285,8 @@ impl TdfReader {
         data: &mut Vec<u8>,
         decoded: &mut Vec<u8>,
         frame: &mut Frame,
-    ) -> Result<()> {
+        allow_truncation: bool,
+    ) -> Result<Option<FrameTruncation>> {
         let info = self
             .frames
             .get(&id)
@@ -295,10 +336,35 @@ impl TdfReader {
             .checked_add(bytes as u64)
             .is_none_or(|end| end > self.binary_length)
         {
-            return Err(header_field(
-                invalid("frame extent is outside binary file"),
-                "frame_size",
-            ));
+            // The header itself was read, so the file holds at least 8 bytes
+            // from the frame offset.
+            let available = self.binary_length - info.binary_offset;
+            if !allow_truncation || self.compression != 1 {
+                return Err(header_field(
+                    invalid("frame extent is outside binary file"),
+                    "frame_size",
+                ));
+            }
+            data.clear();
+            data.resize(available as usize - 8, 0);
+            read_exact_at(&self.binary, data, info.binary_offset + 8)?;
+            decoded.clear();
+            let scans_read = compression::decode_v1_prefix_into(
+                id,
+                data,
+                scans,
+                info.peak_count,
+                self.limits,
+                frame,
+            )?;
+            return Ok(Some(FrameTruncation {
+                scans_declared: scans,
+                scans_read,
+                peaks_declared: info.peak_count,
+                peaks_read: frame.intensities.len(),
+                bytes_declared: bytes as u64,
+                bytes_available: available,
+            }));
         }
         data.clear();
         data.resize(bytes - 8, 0);
@@ -312,7 +378,8 @@ impl TdfReader {
             self.limits,
             decoded,
             frame,
-        )
+        )?;
+        Ok(None)
     }
 
     /// Read the exact per-frame model. Missing references never fall back to another frame.
