@@ -6,7 +6,13 @@ all-features = true
 # Unmaintained and unsound advisories for any crate in the graph fail the check.
 unmaintained = "all"
 yanked = "deny"
-ignore = []
+ignore = [
+    # Accepted 2026-12-16 (Ty): chrono is unmaintained, has no fixed release
+    # and the advisory lists no vulnerability. It is reached only through
+    # turso_core =0.8.2 and parquet 60. Remove this when a turso_core release
+    # (0.9 is a pre-release today) and parquet drop chrono.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no fixed release; via turso_core and parquet; remove when turso_core 0.9 drops it" },
+]
 
 [licenses]
 confidence-threshold = 0.93
