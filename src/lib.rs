@@ -144,6 +144,37 @@ pub struct Frame {
     pub intensities: Vec<u32>,
 }
 
+/// What [`TdfReader::read_frame_allow_truncation`] kept of a frame whose bytes
+/// run past the end of `analysis.tdf_bin`. The frame holds scans
+/// `0..scans_read`, each decoded whole; nothing after them was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameTruncation {
+    /// Scans the frame header declares.
+    pub scans_declared: usize,
+    /// Leading scans decoded, the frame's [`Frame::scan_count`].
+    pub scans_read: usize,
+    /// Peaks `Frames.NumPeaks` declares for the whole frame.
+    pub peaks_declared: usize,
+    /// Peaks decoded from the scans read.
+    pub peaks_read: usize,
+    /// Compressed bytes the frame header declares, header included.
+    pub bytes_declared: u64,
+    /// Bytes the file holds from the frame's offset to its end.
+    pub bytes_available: u64,
+}
+
+impl FrameTruncation {
+    /// Declared scans that were not read.
+    pub fn scans_lost(&self) -> usize {
+        self.scans_declared - self.scans_read
+    }
+
+    /// Declared peaks that were not read.
+    pub fn peaks_lost(&self) -> usize {
+        self.peaks_declared - self.peaks_read
+    }
+}
+
 impl Frame {
     /// Scans stored in the binary frame. This is `Frames.NumScans` for Zstandard
     /// frames; LZF frames may store more.

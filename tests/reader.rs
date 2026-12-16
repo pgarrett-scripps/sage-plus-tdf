@@ -666,3 +666,125 @@ fn read_frame_into_buffers_reuses_the_decoded_buffer_and_matches_read_frame() {
     assert_eq!(frame, lzf.read_frame(10).unwrap());
     assert!(buffers.decoded.is_empty());
 }
+
+/// Copy an acquisition into a temporary directory with `analysis.tdf_bin`
+/// replaced by `binary`.
+fn with_binary(source: &std::path::Path, binary: &[u8]) -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        source.join("analysis.tdf"),
+        temp.path().join("analysis.tdf"),
+    )
+    .unwrap();
+    std::fs::write(temp.path().join("analysis.tdf_bin"), binary).unwrap();
+    temp
+}
+
+#[test]
+fn truncated_frames_are_errors_unless_the_caller_opts_in() {
+    use sage_plus_tdf::{ErrorKind, FrameTruncation};
+    // lzf.d frame 10 declares 2 scans and 2 peaks. Write it as one peak per
+    // scan, TOF 4 then TOF 5, as literal-only LZF blocks.
+    let mut binary = Vec::new();
+    for word in [38u32, 2, 20, 29, 38] {
+        binary.extend(word.to_le_bytes());
+    }
+    for scan in [[-4i32, 10], [-5, 20]] {
+        binary.push(7);
+        binary.extend(scan.iter().flat_map(|word| word.to_le_bytes()));
+    }
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lzf.d");
+    let whole = with_binary(&source, &binary);
+    let reader = TdfReader::open(whole.path()).unwrap();
+    let expected = reader.read_frame(10).unwrap();
+    assert_eq!(expected.scan_offsets, [0, 1, 2]);
+    assert_eq!(expected.tof_indices, [4, 5]);
+    let mut buffers = DecodeBuffers::default();
+    let mut frame = Frame::default();
+    // A whole frame reads as it always does and reports no truncation.
+    assert_eq!(
+        reader
+            .read_frame_allow_truncation(10, &mut buffers, &mut frame)
+            .unwrap(),
+        None
+    );
+    assert_eq!(frame, expected);
+
+    // Cut the last byte: the default read still refuses the frame.
+    let cut = with_binary(&source, &binary[..binary.len() - 1]);
+    let reader = TdfReader::open(cut.path()).unwrap();
+    let error = reader.read_frame(10).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::CorruptData);
+    assert!(error.to_string().contains("outside binary file"), "{error}");
+    let truncation = reader
+        .read_frame_allow_truncation(10, &mut buffers, &mut frame)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        truncation,
+        FrameTruncation {
+            scans_declared: 2,
+            scans_read: 1,
+            peaks_declared: 2,
+            peaks_read: 1,
+            bytes_declared: 38,
+            bytes_available: 37,
+        }
+    );
+    assert_eq!((truncation.scans_lost(), truncation.peaks_lost()), (1, 1));
+    assert_eq!(frame.scan_offsets, [0, 1]);
+    assert_eq!(frame.tof_indices, [4]);
+    assert_eq!(frame.intensities, [10]);
+
+    // A Zstandard frame cannot be decoded in part, opted in or not.
+    let source = fixture();
+    let bytes = std::fs::read(source.join("analysis.tdf_bin")).unwrap();
+    let cut = with_binary(&source, &bytes[..bytes.len() - 1]);
+    let reader = TdfReader::open(cut.path()).unwrap();
+    let error = reader
+        .read_frame_allow_truncation(42, &mut buffers, &mut frame)
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::CorruptData);
+    assert!(reader.read_frame(10).is_ok());
+}
+
+/// Set `SAGE_PLUS_PWIZ_BRUKER` to ProteoWizard's
+/// `pwiz/data/vendor_readers/Bruker/Reader_Bruker_Test.data` (Apache-2.0).
+/// Its `Hela_QC_PASEF_Slot1-first-6-frames.d/analysis.tdf_bin`, sha256
+/// `39fce1867b0f11888222d12241a00c89e6014a9fbc93832a3ff1900a4509991e`, is cut
+/// at 400000 bytes inside frame 6. The counts below are what this reader
+/// decodes; the 1391 peaks in scans 0..100 (`Frames.NumScans`) match the
+/// peaks msconvert writes for frame 6 in that directory's reference mzML.
+#[test]
+fn reads_the_truncated_pwiz_hela_frame_when_available() {
+    let Some(path) = std::env::var_os("SAGE_PLUS_PWIZ_BRUKER") else {
+        println!("skipped: SAGE_PLUS_PWIZ_BRUKER is not set");
+        return;
+    };
+    let path = PathBuf::from(path).join("Hela_QC_PASEF_Slot1-first-6-frames.d");
+    let reader = TdfReader::open(&path).unwrap();
+    for id in 1..=5 {
+        reader.read_frame(id).unwrap();
+    }
+    assert!(reader.read_frame(6).is_err());
+    let mut buffers = DecodeBuffers::default();
+    let mut frame = Frame::default();
+    let truncation = reader
+        .read_frame_allow_truncation(6, &mut buffers, &mut frame)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (truncation.scans_declared, truncation.scans_read),
+        (985, 312)
+    );
+    assert_eq!(
+        (truncation.peaks_declared, truncation.peaks_read),
+        (298_424, 20_486)
+    );
+    assert_eq!(
+        (truncation.bytes_declared, truncation.bytes_available),
+        (1_697_220, 150_144)
+    );
+    assert_eq!(reader.frame(6).unwrap().scan_count, 100);
+    assert_eq!(frame.scan_offsets[100], 1391);
+}
