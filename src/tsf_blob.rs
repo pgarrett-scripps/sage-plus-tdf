@@ -46,6 +46,42 @@ pub(crate) fn line_spectrum_peaks(
     Ok(())
 }
 
+/// Nonzero samples of a decoded TSF profile spectrum. The blob is `samples`
+/// little-endian `u32` intensities, one per digitizer sample, stored as four
+/// byte planes: byte `k` of sample `i` is at `k * samples + i`, the layout of
+/// TDF Zstandard frames.
+pub(crate) fn profile_spectrum_samples(
+    decoded: &[u8],
+    samples: usize,
+    indices: &mut Vec<u32>,
+    intensities: &mut Vec<u32>,
+) -> Result<()> {
+    indices.clear();
+    intensities.clear();
+    if samples.checked_mul(4) != Some(decoded.len()) {
+        return Err(invalid(
+            "decoded profile spectrum length disagrees with DigitizerNumSamples",
+        ));
+    }
+    let (plane0, rest) = decoded.split_at(samples);
+    let (plane1, rest) = rest.split_at(samples);
+    let (plane2, plane3) = rest.split_at(samples);
+    for (index, (((b0, b1), b2), b3)) in plane0
+        .iter()
+        .zip(plane1)
+        .zip(plane2)
+        .zip(plane3)
+        .enumerate()
+    {
+        let intensity = u32::from_le_bytes([*b0, *b1, *b2, *b3]);
+        if intensity != 0 {
+            indices.push(u32::try_from(index).map_err(|_| invalid("sample index overflow"))?);
+            intensities.push(intensity);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,5 +115,35 @@ mod tests {
             assert!(decode(&blob(&indices, &[1.0, 2.0]), 2).is_err());
         }
         assert!(decode(&blob(&[1.0], &[1.0]), 2).is_err());
+    }
+
+    fn planes(samples: &[u32]) -> Vec<u8> {
+        (0..4)
+            .flat_map(|k| samples.iter().map(move |s| s.to_le_bytes()[k]))
+            .collect()
+    }
+
+    #[test]
+    fn profile_keeps_nonzero_samples_from_byte_planes() {
+        let mut indices = vec![9];
+        let mut intensities = vec![9];
+        let samples = [0, 16, 0, 0x0102_0304, 0, 11166];
+        profile_spectrum_samples(&planes(&samples), 6, &mut indices, &mut intensities).unwrap();
+        assert_eq!(indices, [1, 3, 5]);
+        assert_eq!(intensities, [16, 0x0102_0304, 11166]);
+        profile_spectrum_samples(&[], 0, &mut indices, &mut intensities).unwrap();
+        assert!(indices.is_empty() && intensities.is_empty());
+    }
+
+    #[test]
+    fn profile_length_must_match_the_sample_count() {
+        let mut indices = Vec::new();
+        let mut intensities = Vec::new();
+        let bytes = planes(&[1, 2, 3]);
+        assert!(profile_spectrum_samples(&bytes, 2, &mut indices, &mut intensities).is_err());
+        assert!(profile_spectrum_samples(&bytes[..11], 3, &mut indices, &mut intensities).is_err());
+        assert!(
+            profile_spectrum_samples(&bytes, usize::MAX, &mut indices, &mut intensities).is_err()
+        );
     }
 }
